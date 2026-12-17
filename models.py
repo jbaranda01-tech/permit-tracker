@@ -188,16 +188,16 @@ EMPLOYEE_PERMIT_TYPES = [
     ('CERT_MEDICO', 'Certificado Médico Choferil'),
     ('ANTECEDENTES', 'Antecedentes Penales'),
     ('RECORD_CHOFERIL', 'Record Choferil'),
-    ('HM126', 'HM-126 / HM-232'),
+    ('HM126', 'HM-126'),
     ('PRIMEROS_AUXILIOS', 'Primeros Auxilios'),
     ('OTHER', 'Otro'),
 ]
 
-# Retired codes that may still have rows in the DB. HM-126 and HM-232 were merged
-# into a single HM126 permit (one document, one expiration date); employees whose
-# two rows carried genuinely distinct dates/documents keep their HM232 row rather
-# than losing data. Nothing creates new rows with these codes -- they only need a
-# readable label, plus the reachability wiring in app.py.
+# Retired codes that may still have rows in the DB. HM-232 is obsolete: it was
+# first merged into the HM126 slot and then eliminated outright. Rows that the
+# merge left behind keep a readable label (and the reachability wiring in
+# app.py) only until `flask purge-hm232` deletes them. Nothing creates new rows
+# with these codes.
 LEGACY_EMPLOYEE_PERMIT_TYPES = [
     ('HM232', 'HM-232 (legado)'),
 ]

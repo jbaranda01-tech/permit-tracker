@@ -549,3 +549,92 @@ def test_s_readd_without_date_keeps_stored_date(client):
     add_eq_permit(client, eq_id, 'MARBETE', '', '')
     (marb,) = eq_rows(eq_id, 'MARBETE')
     assert marb.applicability == 'YES' and marb.expiration_date == date(2027, 2, 2)
+
+
+# ── HM-232 eliminated (2026-12-17) ─────────────────────────────────────
+
+def test_t_hm232_is_gone_from_the_vocabulary(client):
+    labels = dict(models.EMPLOYEE_PERMIT_TYPES)
+    assert labels['HM126'] == 'HM-126'
+    assert 'HM232' not in labels
+    assert not any('232' in label for label in labels.values())
+    emp_id = new_emp('LB')
+    page = text(client.get(u('employee_detail', id=emp_id)))
+    assert 'HM-232' not in page
+
+
+def test_u_import_ignores_the_hm232_column():
+    from datetime import datetime
+    row = [None] * 16
+    row[14] = datetime(2030, 5, 5)                       # HM-232 only
+    assert appmod._resolve_employee_permits(row)['HM126'] == ('YES', None)
+    row[13] = datetime(2028, 1, 1)                       # HM-126 earlier than HM-232
+    assert appmod._resolve_employee_permits(row)['HM126'] == ('YES', date(2028, 1, 1))
+    row[13], row[14] = 'N/A', datetime(2030, 5, 5)
+    assert appmod._resolve_employee_permits(row)['HM126'] == ('N/A', None)
+    assert 14 not in appmod.EMPLOYEE_PERMIT_COLUMNS
+
+
+def test_v_purge_hm232_cli(client):
+    from click.testing import CliRunner
+
+    def blob(name):
+        db.session.add(FileStorage(filename=name, original_filename=name, data=b'%PDF-1.4'))
+
+    with app.app_context():
+        EmployeePermit.query.filter_by(permit_type='HM232').delete()
+        a = Employee(name=_uniq('HM Own Doc'), company='LB')       # distinct doc -> blob deleted
+        b = Employee(name=_uniq('HM Shared Doc'), company='LB')    # doc shared with HM-126 -> kept
+        c = Employee(name=_uniq('HM Unmerged'), company='PLI')     # HM-126 blank -> skipped
+        d = Employee(name=_uniq('HM Blank'), company='PLI')        # empty legacy slot
+        db.session.add_all([a, b, c, d])
+        db.session.flush()
+        for name in ('hm232_own.pdf', 'hm126_a.pdf', 'hm_shared.pdf', 'hm232_only.pdf'):
+            blob(name)
+        db.session.add_all([
+            EmployeePermit(employee_id=a.id, permit_type='HM126', applicability='YES',
+                           expiration_date=date(2028, 1, 1), file_path='hm126_a.pdf'),
+            EmployeePermit(employee_id=a.id, permit_type='HM232', applicability='YES',
+                           expiration_date=date(2027, 1, 1), file_path='hm232_own.pdf'),
+            EmployeePermit(employee_id=b.id, permit_type='HM126', applicability='YES',
+                           expiration_date=date(2028, 2, 2), file_path='hm_shared.pdf'),
+            EmployeePermit(employee_id=b.id, permit_type='HM232', applicability='YES',
+                           expiration_date=date(2027, 2, 2), file_path='hm_shared.pdf'),
+            EmployeePermit(employee_id=c.id, permit_type='HM126', applicability='N/A'),
+            EmployeePermit(employee_id=c.id, permit_type='HM232', applicability='YES',
+                           expiration_date=date(2027, 3, 3), file_path='hm232_only.pdf'),
+            EmployeePermit(employee_id=d.id, permit_type='HM232', applicability='N/A'),
+        ])
+        db.session.commit()
+        ids = (a.id, b.id, c.id, d.id)
+
+        def count():
+            db.session.expire_all()
+            return EmployeePermit.query.filter_by(permit_type='HM232').count()
+
+        def has(name):
+            return FileStorage.query.filter_by(filename=name).first() is not None
+
+        r = CliRunner().invoke(app.cli, ['purge-hm232', '--dry-run'])
+        assert r.exit_code == 0, r.output or r.exception
+        assert '3 permisos eliminados' in r.output and '1 omitidos' in r.output
+        assert count() == 4 and has('hm232_own.pdf')
+
+        r = CliRunner().invoke(app.cli, ['purge-hm232'])
+        assert r.exit_code == 0, r.output or r.exception
+        assert '3 permisos eliminados, 1 documentos eliminados, 1 omitidos' in r.output
+        assert count() == 1                                   # only the unmerged one survives
+        assert not has('hm232_own.pdf')
+        assert has('hm_shared.pdf') and has('hm126_a.pdf') and has('hm232_only.pdf')
+        assert EmployeePermit.query.filter(
+            EmployeePermit.permit_type == 'HM126',
+            EmployeePermit.employee_id.in_(ids)).count() == 3
+        keeper = EmployeePermit.query.filter_by(employee_id=a.id, permit_type='HM126').one()
+        assert keeper.expiration_date == date(2028, 1, 1) and keeper.file_path == 'hm126_a.pdf'
+
+        r = CliRunner().invoke(app.cli, ['purge-hm232', '--include-unmerged'])
+        assert r.exit_code == 0, r.output or r.exception
+        assert count() == 0 and not has('hm232_only.pdf')
+
+        r = CliRunner().invoke(app.cli, ['purge-hm232'])
+        assert 'nada que eliminar' in r.output

@@ -387,11 +387,11 @@ SPANISH_MONTHS = ('Enero', 'Febrero', 'Marzo', 'Abril', 'Mayo', 'Junio',
 def _legacy_employee_permit_types():
     """Retired employee permit codes that still have rows in the DB.
 
-    HM-232 rows survive the HM-126/HM-232 merge only where the pair carried
-    genuinely distinct dates/documents. Those rows still count toward the
+    HM-232 is obsolete; rows that predate its removal survive until
+    `flask purge-hm232` deletes them. Meanwhile they still count toward the
     dashboard alert tiles, so the filter select and the Excel export have to
-    keep reaching them. Returns [] once the last one is merged away, which
-    removes the option and the column on its own."""
+    keep reaching them. Returns [] once the last one is gone, which removes
+    the option and the column on its own."""
     codes = {code for code, _label in LEGACY_EMPLOYEE_PERMIT_TYPES}
     if not codes:
         return []
@@ -466,7 +466,7 @@ def _permit_type_status(item, permit_type, view):
     # An absent row normally means the permit is pending. Not so for a retired
     # code (HM232): almost nobody has one, and reporting the whole roster as
     # "missing HM-232" is backwards — the filter exists to find the few rows
-    # that survived the merge, not to demand the type from everyone else.
+    # still awaiting the purge, not to demand the type from everyone else.
     if permit_type in {code for code, _label in LEGACY_EMPLOYEE_PERMIT_TYPES}:
         return 'na'
     return 'missing'
@@ -1218,7 +1218,7 @@ def employee_permit_new(emp_id):
     emp = Employee.query.get_or_404(emp_id)
     # Validate against this employee's vocabulary (built-ins + the blanket
     # types for their company) so a stale open tab can't mint a retired code
-    # (e.g. HM232 after the HM-126/HM-232 merge) or another company's type.
+    # (e.g. the obsolete HM232) or another company's type.
     ptype = request.form.get('permit_type', 'OTHER')
     if ptype not in {code for code, _label in employee_permit_types(emp.company)}:
         ptype = 'OTHER'
@@ -1295,12 +1295,9 @@ def equipment_detail(id):
 
 
 # ── EMPLOYEE SHEET COLUMN MAPPING ──────────────────────────────────────
-# The employee import is positional (unlike the header-driven equipment one).
-# Two columns feed a single permit: HM-126 and HM-232 are one certification —
-# one document, one expiration date — so both spreadsheet columns resolve to
-# the merged HM126 permit. Pointing them at the same code naively would add two
-# rows with the same (employee_id, 'HM126') and trip uq_employee_permit_type,
-# so the cells are collapsed by _resolve_employee_permits() before any write.
+# The employee import is positional (unlike the header-driven equipment one),
+# so retired columns stay in the sheet and are simply never read: dropping one
+# from the spreadsheet would shift every column after it.
 EMPLOYEE_PERMIT_COLUMNS = {
     7: 'NTSP',
     8: 'TWIC',
@@ -1309,7 +1306,7 @@ EMPLOYEE_PERMIT_COLUMNS = {
     11: 'RECORD_CHOFERIL',
     # 12 is Camisas (shirt_size), read separately
     13: 'HM126',
-    14: 'HM126',
+    # 14 is HM-232 — obsolete permit, deliberately ignored
     15: 'PRIMEROS_AUXILIOS',
 }
 
@@ -1342,9 +1339,10 @@ def _employee_permit_cell(val):
 def _resolve_employee_permits(row):
     """Row → {permit_type: (applicability, expiration_date)}.
 
-    Columns sharing a permit code (the two HM ones) are combined by precedence:
-    a real date wins — the later of two dates — then an explicit N/A over a
-    blank cell, then blank (applicable but missing)."""
+    Only the columns in EMPLOYEE_PERMIT_COLUMNS are read (the retired HM-232
+    column is not). Should two columns ever share a permit code they are
+    combined by precedence: a real date wins — the later of two dates — then
+    an explicit N/A over a blank cell, then blank (applicable but missing)."""
     resolved = {}
     for col_idx, ptype in EMPLOYEE_PERMIT_COLUMNS.items():
         if col_idx >= len(row):
@@ -2688,7 +2686,6 @@ PDF_PERMIT_SHORT_LABELS = {
     'CERT_MEDICO': 'Cert. Méd.',
     'ANTECEDENTES': 'Antec.',
     'RECORD_CHOFERIL': 'Rec. Chof.',
-    'HM126': 'HM-126/232',
     'PRIMEROS_AUXILIOS': 'P. Auxilios',
 }
 
@@ -2831,7 +2828,7 @@ def export_excel():
 
     if employees:
         # Legacy codes get a column only while rows still carry them, so the
-        # sheet doesn't grow a permanently empty HM-232 column after the merge.
+        # sheet doesn't carry a permanently empty HM-232 column.
         # Blanket types: the selected company's, or all of them when unscoped.
         emp_permit_types = [(c, l) for c, l in employee_permit_types(company_filter or None)
                             if c != 'OTHER'] + _legacy_employee_permit_types()
@@ -3750,98 +3747,78 @@ def migrate_shared_insurance(dry_run):
     print(f'{prefix}Shared-insurance migration complete.')
 
 
-@app.cli.command('merge-hm-permits')
+@app.cli.command('purge-hm232')
 @click.option('--dry-run', is_flag=True, help='Preview changes without modifying the database.')
-def merge_hm_permits(dry_run):
-    """Merge each employee's HM-232 permit into the merged HM-126 slot.
+@click.option('--include-unmerged', is_flag=True,
+              help='Also delete HM-232 rows whose data never reached an HM-126 permit.')
+def purge_hm232(dry_run, include_unmerged):
+    """Delete every leftover HM-232 employee permit and its attached document.
 
-    HM-126 and HM-232 are one certification (one document, one expiration), so
-    HM232 was dropped from EMPLOYEE_PERMIT_TYPES. Surviving rows are folded into
-    the HM126 row where that is unambiguous; a pair carrying genuinely distinct
-    dates or two distinct documents is LEFT ALONE and reported, so no real data
-    is lost (those render as "HM-232 (legado)"). Idempotent.
+    HM-232 is obsolete. The HM-126 permit (code HM126) is never touched.
+
+    One safety net: an HM-232 row that carries a date or a document while the
+    same employee's HM-126 permit has neither is probably the only copy of
+    that certification (data the old merge never moved). Those rows are
+    listed and SKIPPED unless --include-unmerged is passed. Idempotent.
 
     Deliberately not @protect_uploaded_files()-decorated: that guard exists to
-    stop *imports* touching documents and would raise ProtectedFileError on the
-    legitimate file transfer below (same reasoning as `flask dedup`)."""
+    stop *imports* touching documents and would raise ProtectedFileError here
+    (same reasoning as `flask dedup`)."""
     prefix = '[DRY RUN] ' if dry_run else ''
-
-    MERGE_FIELDS = ('expiration_date', 'permit_number', 'issuing_authority',
-                    'file_path', 'renewal_cost', 'notes')
 
     legacy = EmployeePermit.query.filter_by(permit_type='HM232').all()
     if not legacy:
-        print(f'{prefix}No hay permisos HM-232 pendientes — nada que fusionar.')
+        print(f'{prefix}No hay permisos HM-232 — nada que eliminar.')
         return
 
-    renombrados = fusionados = 0
-    conflictos = []
+    eliminados = documentos = 0
+    omitidos = []
+    purged_ids = {p.id for p in legacy}
 
     for old in legacy:
         emp = Employee.query.get(old.employee_id)
         who = emp.name if emp else f'empleado #{old.employee_id}'
+        detail = (f'id={old.id}, exp={old.expiration_date}, '
+                  f'doc={"sí" if old.file_path else "no"}')
+
+        has_data = old.expiration_date is not None or bool(old.file_path)
         keeper = EmployeePermit.query.filter_by(
             employee_id=old.employee_id, permit_type='HM126'
         ).first()
-
-        if not keeper:
-            # Nothing to merge into — rename in place, preserving id/file/dates.
-            print(f'  {prefix}{who}: HM-232 → HM-126 (id={old.id}, '
-                  f'exp={old.expiration_date}, doc={"sí" if old.file_path else "no"})')
-            if not dry_run:
-                old.permit_type = 'HM126'
-            renombrados += 1
+        keeper_blank = (keeper is None
+                        or (keeper.expiration_date is None and not keeper.file_path))
+        if has_data and keeper_blank and not include_unmerged:
+            omitidos.append(f'  - {who}: HM-232 ({detail}) — su HM-126 está vacío')
+            purged_ids.discard(old.id)
             continue
 
-        keeper_blank = keeper.expiration_date is None and not keeper.file_path
-        old_blank = old.expiration_date is None and not old.file_path
-        same_date = keeper.expiration_date == old.expiration_date
-        same_doc = (not old.file_path) or old.file_path == keeper.file_path
+        print(f'  {prefix}{who}: HM-232 ({detail}) — se elimina')
+        if old.file_path:
+            # The old merge left some documents shared with the HM-126 row;
+            # only delete a blob no surviving permit still points at.
+            shared = EmployeePermit.query.filter(
+                EmployeePermit.file_path == old.file_path,
+                EmployeePermit.id.notin_(purged_ids),
+            ).first()
+            if shared is None:
+                documentos += 1
+                if not dry_run:
+                    delete_stored_file(old.file_path)
+        if not dry_run:
+            db.session.delete(old)
+        eliminados += 1
 
-        if keeper_blank:
-            # The usual case: employee_detail's write-on-read backfill already
-            # created an empty N/A HM126 slot. Move the real data into it.
-            print(f'  {prefix}{who}: HM-232 (id={old.id}) → HM-126 vacío (id={keeper.id})')
-            if not dry_run:
-                for field in MERGE_FIELDS:
-                    if not getattr(keeper, field):
-                        setattr(keeper, field, getattr(old, field))
-                keeper.applicability = old.applicability or keeper.applicability
-                # file_path was transferred — do NOT delete_stored_file here
-                db.session.delete(old)
-            fusionados += 1
-        elif old_blank:
-            # Also common: the backfill left an empty HM-232 slot beside a real
-            # HM-126. There is nothing to preserve, and it is not a conflict.
-            print(f'  {prefix}{who}: HM-232 (id={old.id}) sin datos — se elimina')
-            if not dry_run:
-                db.session.delete(old)
-            fusionados += 1
-        elif same_date and same_doc:
-            # Redundant copy of the same certification — drop it. The blob is
-            # either absent or shared with the keeper, so it is never deleted.
-            print(f'  {prefix}{who}: HM-232 (id={old.id}) duplica HM-126 — se elimina')
-            if not dry_run:
-                db.session.delete(old)
-            fusionados += 1
-        else:
-            conflictos.append(
-                f'  - {who}: HM-126 exp={keeper.expiration_date} '
-                f'doc={"sí" if keeper.file_path else "no"} | '
-                f'HM-232 exp={old.expiration_date} '
-                f'doc={"sí" if old.file_path else "no"}'
-            )
-
-    if conflictos:
-        print(f'\n{prefix}Conflictos (fechas o documentos distintos — se conservan ambos):')
-        for line in conflictos:
+    if omitidos:
+        print(f'\n{prefix}Omitidos — el HM-232 es el único registro con datos '
+              f'(pase los datos al HM-126 o use --include-unmerged):')
+        for line in omitidos:
             print(line)
 
     if not dry_run:
         db.session.commit()
 
-    print(f'\n{prefix}Fusión HM-126/HM-232 completa: {renombrados} renombrados, '
-          f'{fusionados} fusionados, {len(conflictos)} conflictos.')
+    print(f'\n{prefix}Purga HM-232 completa: {eliminados} permisos eliminados, '
+          f'{documentos} documentos eliminados, {len(omitidos)} omitidos.')
 
 
 @app.cli.command('send-notifications')
