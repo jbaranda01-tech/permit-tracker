@@ -193,15 +193,6 @@ EMPLOYEE_PERMIT_TYPES = [
     ('OTHER', 'Otro'),
 ]
 
-# Retired codes that may still have rows in the DB. HM-232 is obsolete: it was
-# first merged into the HM126 slot and then eliminated outright. Rows that the
-# merge left behind keep a readable label (and the reachability wiring in
-# app.py) only until `flask purge-hm232` deletes them. Nothing creates new rows
-# with these codes.
-LEGACY_EMPLOYEE_PERMIT_TYPES = [
-    ('HM232', 'HM-232 (legado)'),
-]
-
 # Codes a DB-defined (blanket) permit type may never shadow: the built-ins, the
 # retired ones, and the dashboard's LICENCIA pseudo-type. Custom codes always
 # carry CUSTOM_PERMIT_CODE_PREFIX, so a collision is impossible by construction;
@@ -210,7 +201,7 @@ LEGACY_EMPLOYEE_PERMIT_TYPES = [
 CUSTOM_PERMIT_CODE_PREFIX = 'CUSTOM_'
 RESERVED_EMPLOYEE_PERMIT_CODES = (
     {code for code, _label in EMPLOYEE_PERMIT_TYPES}
-    | {code for code, _label in LEGACY_EMPLOYEE_PERMIT_TYPES}
+    | {'HM232', 'HM_232'}   # merged into HM126; never to be recreated
     | {'LICENCIA'}
 )
 PERMIT_TYPE_COMPANY_CHOICES = [
@@ -329,9 +320,6 @@ class EmployeePermit(db.Model):
         if self.permit_type == 'OTHER' and self.permit_name:
             return self.permit_name
         for code, name in EMPLOYEE_PERMIT_TYPES:
-            if code == self.permit_type:
-                return name
-        for code, name in LEGACY_EMPLOYEE_PERMIT_TYPES:
             if code == self.permit_type:
                 return name
         custom = custom_employee_permit_labels().get(self.permit_type)

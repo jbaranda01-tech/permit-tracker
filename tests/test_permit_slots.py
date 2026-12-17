@@ -551,90 +551,137 @@ def test_s_readd_without_date_keeps_stored_date(client):
     assert marb.applicability == 'YES' and marb.expiration_date == date(2027, 2, 2)
 
 
-# ── HM-232 eliminated (2026-12-17) ─────────────────────────────────────
+# ── HM-232 folded into HM-126 (2026-12-17) ─────────────────────────────
 
-def test_t_hm232_is_gone_from_the_vocabulary(client):
-    labels = dict(models.EMPLOYEE_PERMIT_TYPES)
-    assert labels['HM126'] == 'HM-126'
-    assert 'HM232' not in labels
-    assert not any('232' in label for label in labels.values())
-    emp_id = new_emp('LB')
-    page = text(client.get(u('employee_detail', id=emp_id)))
-    assert 'HM-232' not in page
+def _hm(emp, code, applicability='YES', exp=None, doc=None, **kw):
+    if doc and not FileStorage.query.filter_by(filename=doc).first():
+        db.session.add(FileStorage(filename=doc, original_filename=doc, data=b'%PDF-1.4'))
+    db.session.add(EmployeePermit(employee_id=emp.id, permit_type=code,
+                                  applicability=applicability, expiration_date=exp,
+                                  file_path=doc, **kw))
+    db.session.flush()
 
 
-def test_u_import_ignores_the_hm232_column():
+def _has_blob(name):
+    return FileStorage.query.filter_by(filename=name).first() is not None
+
+
+def test_t_hm232_merges_into_hm126(client):
     from datetime import datetime
-    row = [None] * 16
-    row[14] = datetime(2030, 5, 5)                       # HM-232 only
-    assert appmod._resolve_employee_permits(row)['HM126'] == ('YES', None)
-    row[13] = datetime(2028, 1, 1)                       # HM-126 earlier than HM-232
-    assert appmod._resolve_employee_permits(row)['HM126'] == ('YES', date(2028, 1, 1))
-    row[13], row[14] = 'N/A', datetime(2030, 5, 5)
-    assert appmod._resolve_employee_permits(row)['HM126'] == ('N/A', None)
-    assert 14 not in appmod.EMPLOYEE_PERMIT_COLUMNS
-
-
-def test_v_purge_hm232_cli(client):
-    from click.testing import CliRunner
-
-    def blob(name):
-        db.session.add(FileStorage(filename=name, original_filename=name, data=b'%PDF-1.4'))
-
+    D1, D2 = date(2028, 1, 1), date(2029, 2, 2)
     with app.app_context():
-        EmployeePermit.query.filter_by(permit_type='HM232').delete()
-        a = Employee(name=_uniq('HM Own Doc'), company='LB')       # distinct doc -> blob deleted
-        b = Employee(name=_uniq('HM Shared Doc'), company='LB')    # doc shared with HM-126 -> kept
-        c = Employee(name=_uniq('HM Unmerged'), company='PLI')     # HM-126 blank -> skipped
-        d = Employee(name=_uniq('HM Blank'), company='PLI')        # empty legacy slot
-        db.session.add_all([a, b, c, d])
+        emps = {k: Employee(name=_uniq(f'HM {k}'), company='LB') for k in
+                ('only', 'blank', 'both', 'partial', 'shared', 'empty', 'archived', 'hidden')}
+        emps['archived'].archived_at = datetime.utcnow()
+        db.session.add_all(emps.values())
         db.session.flush()
-        for name in ('hm232_own.pdf', 'hm126_a.pdf', 'hm_shared.pdf', 'hm232_only.pdf'):
-            blob(name)
-        db.session.add_all([
-            EmployeePermit(employee_id=a.id, permit_type='HM126', applicability='YES',
-                           expiration_date=date(2028, 1, 1), file_path='hm126_a.pdf'),
-            EmployeePermit(employee_id=a.id, permit_type='HM232', applicability='YES',
-                           expiration_date=date(2027, 1, 1), file_path='hm232_own.pdf'),
-            EmployeePermit(employee_id=b.id, permit_type='HM126', applicability='YES',
-                           expiration_date=date(2028, 2, 2), file_path='hm_shared.pdf'),
-            EmployeePermit(employee_id=b.id, permit_type='HM232', applicability='YES',
-                           expiration_date=date(2027, 2, 2), file_path='hm_shared.pdf'),
-            EmployeePermit(employee_id=c.id, permit_type='HM126', applicability='N/A'),
-            EmployeePermit(employee_id=c.id, permit_type='HM232', applicability='YES',
-                           expiration_date=date(2027, 3, 3), file_path='hm232_only.pdf'),
-            EmployeePermit(employee_id=d.id, permit_type='HM232', applicability='N/A'),
-        ])
+        _hm(emps['only'], 'HM232', exp=D2, doc='only.pdf')
+        for k in ('blank', 'archived'):
+            _hm(emps[k], 'HM126', 'N/A')
+            _hm(emps[k], 'HM232', exp=D2, doc=f'{k}.pdf', permit_number='77')
+        _hm(emps['both'], 'HM126', exp=D1, doc='both126.pdf')
+        _hm(emps['both'], 'HM232', exp=D2, doc='both232.pdf')       # later date still loses
+        _hm(emps['partial'], 'HM126', exp=D1)
+        _hm(emps['partial'], 'HM232', exp=D2, doc='partial.pdf', notes='nota')
+        _hm(emps['shared'], 'HM126', exp=D1, doc='shared.pdf')
+        _hm(emps['shared'], 'HM232', exp=D1, doc='shared.pdf')
+        _hm(emps['empty'], 'HM126', exp=D1)
+        _hm(emps['empty'], 'HM232', 'N/A')
+        _hm(emps['hidden'], 'HM126', 'N/A', exp=D1)                 # hidden, has own data
+        _hm(emps['hidden'], 'HM232', exp=D2)
         db.session.commit()
-        ids = (a.id, b.id, c.id, d.id)
+        ids = {k: e.id for k, e in emps.items()}
 
-        def count():
-            db.session.expire_all()
-            return EmployeePermit.query.filter_by(permit_type='HM232').count()
+        counts = appmod._merge_hm232_permits()
+        assert counts['moved'] == 1 and counts['merged'] == 7
+        assert counts['documents_deleted'] == 1
+        assert sorted(counts['discarded']) == sorted(
+            ids[k] for k in ('both', 'partial', 'hidden'))
 
-        def has(name):
-            return FileStorage.query.filter_by(filename=name).first() is not None
+        db.session.expire_all()
+        assert EmployeePermit.query.filter_by(permit_type='HM232').count() == 0
 
-        r = CliRunner().invoke(app.cli, ['purge-hm232', '--dry-run'])
-        assert r.exit_code == 0, r.output or r.exception
-        assert '3 permisos eliminados' in r.output and '1 omitidos' in r.output
-        assert count() == 4 and has('hm232_own.pdf')
+        def got(k):
+            p = EmployeePermit.query.filter_by(employee_id=ids[k], permit_type='HM126').one()
+            return p.applicability, p.expiration_date, p.file_path
+        assert got('only') == ('YES', D2, 'only.pdf')
+        assert got('blank') == ('YES', D2, 'blank.pdf')
+        assert got('archived') == ('YES', D2, 'archived.pdf')
+        assert got('both') == ('YES', D1, 'both126.pdf')
+        assert got('partial') == ('YES', D1, 'partial.pdf')
+        assert got('shared') == ('YES', D1, 'shared.pdf')
+        assert got('empty') == ('YES', D1, None)
+        assert got('hidden') == ('N/A', D1, None)
+        assert not _has_blob('both232.pdf')
+        for name in ('only', 'blank', 'archived', 'both126', 'partial', 'shared'):
+            assert _has_blob(f'{name}.pdf'), name
 
-        r = CliRunner().invoke(app.cli, ['purge-hm232'])
-        assert r.exit_code == 0, r.output or r.exception
-        assert '3 permisos eliminados, 1 documentos eliminados, 1 omitidos' in r.output
-        assert count() == 1                                   # only the unmerged one survives
-        assert not has('hm232_own.pdf')
-        assert has('hm_shared.pdf') and has('hm126_a.pdf') and has('hm232_only.pdf')
-        assert EmployeePermit.query.filter(
-            EmployeePermit.permit_type == 'HM126',
-            EmployeePermit.employee_id.in_(ids)).count() == 3
-        keeper = EmployeePermit.query.filter_by(employee_id=a.id, permit_type='HM126').one()
-        assert keeper.expiration_date == date(2028, 1, 1) and keeper.file_path == 'hm126_a.pdf'
+        again = appmod._merge_hm232_permits()
+        assert again == {'moved': 0, 'merged': 0, 'documents_deleted': 0, 'discarded': []}
 
-        r = CliRunner().invoke(app.cli, ['purge-hm232', '--include-unmerged'])
-        assert r.exit_code == 0, r.output or r.exception
-        assert count() == 0 and not has('hm232_only.pdf')
+    # Nothing user-facing mentions it any more.
+    pages = [u('dashboard', view='employees'), u('dashboard', permit_type='HM232'),
+             u('employee_detail', id=ids['only']), u('import_data')]
+    for url in pages:
+        page = text(client.get(url))
+        assert 'HM-232' not in page and 'HM232' not in page, url
+    assert 'HM-126' in text(client.get(u('employee_detail', id=ids['only'])))
 
-        r = CliRunner().invoke(app.cli, ['purge-hm232'])
-        assert 'nada que eliminar' in r.output
+    from openpyxl import load_workbook
+    r = client.get(u('export_excel', type='employees'))
+    headers = [c.value for c in load_workbook(io.BytesIO(r.data))['Empleados'][1]]
+    assert 'HM-126' in headers and not any('232' in h for h in headers)
+    with app.test_request_context():
+        assert not any('232' in label for _c, label in appmod._pdf_employee_permit_types('LB'))
+
+
+def _employee_sheet(with_hm232, name, hm126, hm232, first_aid):
+    from openpyxl import Workbook
+    headers = ['Nombre Empleado', 'Compañía', 'Área', 'Status', '# Licencia', 'Exp. Licencia',
+               'Endoso HAZMAT', 'NTSP', 'TWIC', 'Cert. Médico', 'Antecedentes',
+               'Record Choferil', 'Camisas', 'HM-126']
+    row = [name, 'LB'] + [None] * 11 + [hm126]
+    if with_hm232:
+        headers.append('HM-232')
+        row.append(hm232)
+    wb = Workbook()
+    wb.active.append(headers + ['Primeros Auxilios'])
+    wb.active.append(row + [first_aid])
+    buf = io.BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    return buf
+
+
+@pytest.mark.parametrize('with_hm232, hm126, hm232, expected', [
+    (True, None, (2030, 5, 5), ('YES', date(2030, 5, 5))),            # fallback
+    (True, 'N/A', (2030, 5, 5), ('YES', date(2030, 5, 5))),
+    (True, (2028, 1, 1), (2030, 5, 5), ('YES', date(2028, 1, 1))),    # base wins
+    (True, 'N/A', None, ('N/A', None)),
+    (True, None, 'N/A', ('YES', None)),
+    (False, (2028, 1, 1), None, ('YES', date(2028, 1, 1))),           # column removed
+])
+def test_u_import_hm232_column_is_optional(client, with_hm232, hm126, hm232, expected):
+    from datetime import datetime
+    cell = lambda v: datetime(*v) if isinstance(v, tuple) else v
+    name = _uniq('HM Import')
+    for _ in range(2):     # new employee, then the update path
+        client.get(u('import_data'))
+        with client.session_transaction() as sess:
+            token = sess['import_token']
+        sheet = _employee_sheet(with_hm232, name, cell(hm126), cell(hm232), datetime(2031, 3, 3))
+        client.post(u('import_data'), data={'import_token': token, 'file': (sheet, 'e.xlsx')},
+                    content_type='multipart/form-data')
+        with app.app_context():
+            emp = Employee.query.filter_by(name=name).one()
+            permits = {p.permit_type: p for p in emp.permits}
+            assert 'HM232' not in permits
+            assert (permits['HM126'].applicability, permits['HM126'].expiration_date) == expected
+            assert permits['PRIMEROS_AUXILIOS'].expiration_date == date(2031, 3, 3)
+
+
+def test_v_hm232_cannot_be_recreated(client):
+    for label in ('HM-232', 'HM232', 'hm 232'):
+        client.post(u('admin_permit_type_new'), data={'label': label, 'company': 'ALL'})
+    with app.app_context():
+        assert not any('232' in t.code for t in models.EmployeePermitType.query.all())

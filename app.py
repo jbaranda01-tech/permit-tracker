@@ -26,7 +26,7 @@ from config import Config
 from flask_compress import Compress
 from models import (
     db, User, Employee, EmployeePermit, Equipment, EquipmentPermit,
-    CompanyPermit, EMPLOYEE_PERMIT_TYPES, LEGACY_EMPLOYEE_PERMIT_TYPES,
+    CompanyPermit, EMPLOYEE_PERMIT_TYPES,
     EQUIPMENT_PERMIT_TYPES,
     COMPANY_PERMIT_TYPES, FileStorage, NotificationLog,
     protect_uploaded_files, ProtectedFileError,
@@ -384,25 +384,6 @@ SPANISH_MONTHS = ('Enero', 'Febrero', 'Marzo', 'Abril', 'Mayo', 'Junio',
                   'Julio', 'Agosto', 'Septiembre', 'Octubre', 'Noviembre', 'Diciembre')
 
 
-def _legacy_employee_permit_types():
-    """Retired employee permit codes that still have rows in the DB.
-
-    HM-232 is obsolete; rows that predate its removal survive until
-    `flask purge-hm232` deletes them. Meanwhile they still count toward the
-    dashboard alert tiles, so the filter select and the Excel export have to
-    keep reaching them. Returns [] once the last one is gone, which removes
-    the option and the column on its own."""
-    codes = {code for code, _label in LEGACY_EMPLOYEE_PERMIT_TYPES}
-    if not codes:
-        return []
-    present = {
-        row[0] for row in db.session.query(EmployeePermit.permit_type)
-        .filter(EmployeePermit.permit_type.in_(codes)).distinct()
-    }
-    return [(code, label) for code, label in LEGACY_EMPLOYEE_PERMIT_TYPES
-            if code in present]
-
-
 def _exp_month_options(view):
     """('YYYY-MM', 'Agosto 2026') pairs for every month with a counted expiration.
 
@@ -463,12 +444,6 @@ def _permit_type_status(item, permit_type, view):
         custom = custom_employee_permit_index().get(permit_type)
         if custom is None or not custom.applies_to(item.company):
             return 'na'
-    # An absent row normally means the permit is pending. Not so for a retired
-    # code (HM232): almost nobody has one, and reporting the whole roster as
-    # "missing HM-232" is backwards — the filter exists to find the few rows
-    # still awaiting the purge, not to demand the type from everyone else.
-    if permit_type in {code for code, _label in LEGACY_EMPLOYEE_PERMIT_TYPES}:
-        return 'na'
     return 'missing'
 
 
@@ -566,7 +541,6 @@ def _dashboard_context(args, view=None, with_counts=True):
             if custom and not company_filter and custom.company != 'ALL':
                 label = f'{label} ({custom.company})'
             permit_types.append((code, label))
-        permit_types += _legacy_employee_permit_types()
     permit_type = args.get('permit_type', '')
     if permit_type not in {code for code, _label in permit_types}:
         permit_type = ''
@@ -1218,7 +1192,7 @@ def employee_permit_new(emp_id):
     emp = Employee.query.get_or_404(emp_id)
     # Validate against this employee's vocabulary (built-ins + the blanket
     # types for their company) so a stale open tab can't mint a retired code
-    # (e.g. the obsolete HM232) or another company's type.
+    # or another company's type.
     ptype = request.form.get('permit_type', 'OTHER')
     if ptype not in {code for code, _label in employee_permit_types(emp.company)}:
         ptype = 'OTHER'
@@ -1296,8 +1270,9 @@ def equipment_detail(id):
 
 # ── EMPLOYEE SHEET COLUMN MAPPING ──────────────────────────────────────
 # The employee import is positional (unlike the header-driven equipment one),
-# so retired columns stay in the sheet and are simply never read: dropping one
-# from the spreadsheet would shift every column after it.
+# except for its last columns: HM-126 and HM-232 are one permit (HM126), so the
+# old sheet's HM-232 column is optional, and Primeros Auxilios moves one place
+# left in sheets that dropped it. _employee_permit_columns() settles which.
 EMPLOYEE_PERMIT_COLUMNS = {
     7: 'NTSP',
     8: 'TWIC',
@@ -1306,9 +1281,24 @@ EMPLOYEE_PERMIT_COLUMNS = {
     11: 'RECORD_CHOFERIL',
     # 12 is Camisas (shirt_size), read separately
     13: 'HM126',
-    # 14 is HM-232 — obsolete permit, deliberately ignored
-    15: 'PRIMEROS_AUXILIOS',
 }
+HM232_COLUMN = 14               # only when its header says so
+FIRST_AID_DEFAULT_COLUMN = 15   # when no header names it
+
+
+def _employee_permit_columns(headers):
+    """Header row → {column index: permit code}, HM-126 before its HM-232 fallback."""
+    normalized = [_normalize_header(h) for h in headers]
+    columns = dict(EMPLOYEE_PERMIT_COLUMNS)
+    first_aid = next((i for i, h in enumerate(normalized)
+                      if i >= HM232_COLUMN and ('AUXILIO' in h or 'CPR' in h)),
+                     FIRST_AID_DEFAULT_COLUMN)
+    if len(normalized) > HM232_COLUMN and first_aid != HM232_COLUMN:
+        header = normalized[HM232_COLUMN]
+        if '232' in header and '126' not in header:
+            columns[HM232_COLUMN] = 'HM126'
+    columns[first_aid] = 'PRIMEROS_AUXILIOS'
+    return columns
 
 
 def _employee_permit_cell(val):
@@ -1336,27 +1326,19 @@ def _employee_permit_cell(val):
     return applicability, exp_date
 
 
-def _resolve_employee_permits(row):
+def _resolve_employee_permits(row, columns):
     """Row → {permit_type: (applicability, expiration_date)}.
 
-    Only the columns in EMPLOYEE_PERMIT_COLUMNS are read (the retired HM-232
-    column is not). Should two columns ever share a permit code they are
-    combined by precedence: a real date wins — the later of two dates — then
-    an explicit N/A over a blank cell, then blank (applicable but missing)."""
+    ``columns`` comes from _employee_permit_columns(). When two columns share a
+    code (HM-126 and the old HM-232 column) the first one is the base: the
+    second only counts if it has a date and the base has none."""
     resolved = {}
-    for col_idx, ptype in EMPLOYEE_PERMIT_COLUMNS.items():
+    for col_idx, ptype in columns.items():
         if col_idx >= len(row):
             continue
         applicability, exp_date = _employee_permit_cell(row[col_idx])
-        if ptype not in resolved:
+        if ptype not in resolved or (exp_date and resolved[ptype][1] is None):
             resolved[ptype] = (applicability, exp_date)
-            continue
-
-        _prev_app, prev_date = resolved[ptype]
-        if exp_date and (prev_date is None or exp_date > prev_date):
-            resolved[ptype] = (applicability, exp_date)
-        elif prev_date is None and exp_date is None and applicability == 'N/A':
-            resolved[ptype] = (applicability, prev_date)
     return resolved
 
 
@@ -2147,6 +2129,7 @@ def import_data():
                 flash('El archivo no parece ser de empleados. Verifique que está usando la plantilla correcta.', 'danger')
                 return redirect(url_for('import_data'))
 
+            permit_columns = _employee_permit_columns(rows[0])
             for row in rows[1:]:
                 if not row[0]:
                     continue
@@ -2162,7 +2145,7 @@ def import_data():
                     continue
                 if existing:
                     # Update permits for existing employee
-                    for ptype, (applicability, exp_date) in _resolve_employee_permits(row).items():
+                    for ptype, (applicability, exp_date) in _resolve_employee_permits(row, permit_columns).items():
                         permit = EmployeePermit.query.filter_by(
                             employee_id=existing.id, permit_type=ptype
                         ).first()
@@ -2227,7 +2210,7 @@ def import_data():
                 db.session.flush()
 
                 # Create permits from columns
-                for ptype, (applicability, exp_date) in _resolve_employee_permits(row).items():
+                for ptype, (applicability, exp_date) in _resolve_employee_permits(row, permit_columns).items():
                     permit = EmployeePermit(
                         employee_id=emp.id,
                         permit_type=ptype,
@@ -2827,11 +2810,9 @@ def export_excel():
     wb.remove(wb.active)  # drop the default sheet; we create named ones
 
     if employees:
-        # Legacy codes get a column only while rows still carry them, so the
-        # sheet doesn't carry a permanently empty HM-232 column.
         # Blanket types: the selected company's, or all of them when unscoped.
         emp_permit_types = [(c, l) for c, l in employee_permit_types(company_filter or None)
-                            if c != 'OTHER'] + _legacy_employee_permit_types()
+                            if c != 'OTHER']
         custom_index = custom_employee_permit_index()
         emp_headers = ['Empresa', 'Nombre', 'Área', 'Puesto', 'Licencia'] + \
                       [label for _code, label in emp_permit_types]
@@ -3563,6 +3544,50 @@ def _clear_none_strings():
     return repaired
 
 
+def _merge_hm232_permits():
+    """Fold every HM232 employee permit into the employee's HM126 one. Idempotent.
+
+    They are a single permit and HM-126 is the base: its own values always win,
+    HM-232 only fills the fields HM-126 left blank, and whatever is left over
+    (document included) is deleted. A document another permit still points at is
+    kept. Runs on every boot, archived employees included.
+
+    Returns {'moved', 'merged', 'documents_deleted', 'discarded'}, the last one
+    listing the ids of employees whose HM-232 date or document lost to HM-126's.
+    Not @protect_uploaded_files()-guarded (same reasoning as `flask dedup`)."""
+    counts = {'moved': 0, 'merged': 0, 'documents_deleted': 0, 'discarded': []}
+
+    for old in EmployeePermit.query.filter_by(permit_type='HM232').all():
+        keeper = EmployeePermit.query.filter_by(
+            employee_id=old.employee_id, permit_type='HM126').first()
+        if keeper is None:
+            old.permit_type = 'HM126'
+            counts['moved'] += 1
+            continue
+
+        if (keeper.expiration_date is None and not keeper.file_path
+                and old.applicability != 'N/A'):
+            keeper.applicability = 'YES'
+        for field in ('expiration_date', 'permit_number', 'issuing_authority',
+                      'file_path', 'renewal_cost', 'notes'):
+            if getattr(keeper, field) in (None, ''):
+                setattr(keeper, field, getattr(old, field))
+
+        if ((old.expiration_date and old.expiration_date != keeper.expiration_date)
+                or (old.file_path and old.file_path != keeper.file_path)):
+            counts['discarded'].append(old.employee_id)
+        if old.file_path and EmployeePermit.query.filter(
+                EmployeePermit.file_path == old.file_path,
+                EmployeePermit.id != old.id).first() is None:
+            delete_stored_file(old.file_path)
+            counts['documents_deleted'] += 1
+        db.session.delete(old)
+        counts['merged'] += 1
+
+    db.session.commit()
+    return counts
+
+
 def _migrate_issue_statuses(dry_run=False):
     """Rewrite retired issue-status codes to the merged three-status vocabulary.
 
@@ -3747,80 +3772,6 @@ def migrate_shared_insurance(dry_run):
     print(f'{prefix}Shared-insurance migration complete.')
 
 
-@app.cli.command('purge-hm232')
-@click.option('--dry-run', is_flag=True, help='Preview changes without modifying the database.')
-@click.option('--include-unmerged', is_flag=True,
-              help='Also delete HM-232 rows whose data never reached an HM-126 permit.')
-def purge_hm232(dry_run, include_unmerged):
-    """Delete every leftover HM-232 employee permit and its attached document.
-
-    HM-232 is obsolete. The HM-126 permit (code HM126) is never touched.
-
-    One safety net: an HM-232 row that carries a date or a document while the
-    same employee's HM-126 permit has neither is probably the only copy of
-    that certification (data the old merge never moved). Those rows are
-    listed and SKIPPED unless --include-unmerged is passed. Idempotent.
-
-    Deliberately not @protect_uploaded_files()-decorated: that guard exists to
-    stop *imports* touching documents and would raise ProtectedFileError here
-    (same reasoning as `flask dedup`)."""
-    prefix = '[DRY RUN] ' if dry_run else ''
-
-    legacy = EmployeePermit.query.filter_by(permit_type='HM232').all()
-    if not legacy:
-        print(f'{prefix}No hay permisos HM-232 — nada que eliminar.')
-        return
-
-    eliminados = documentos = 0
-    omitidos = []
-    purged_ids = {p.id for p in legacy}
-
-    for old in legacy:
-        emp = Employee.query.get(old.employee_id)
-        who = emp.name if emp else f'empleado #{old.employee_id}'
-        detail = (f'id={old.id}, exp={old.expiration_date}, '
-                  f'doc={"sí" if old.file_path else "no"}')
-
-        has_data = old.expiration_date is not None or bool(old.file_path)
-        keeper = EmployeePermit.query.filter_by(
-            employee_id=old.employee_id, permit_type='HM126'
-        ).first()
-        keeper_blank = (keeper is None
-                        or (keeper.expiration_date is None and not keeper.file_path))
-        if has_data and keeper_blank and not include_unmerged:
-            omitidos.append(f'  - {who}: HM-232 ({detail}) — su HM-126 está vacío')
-            purged_ids.discard(old.id)
-            continue
-
-        print(f'  {prefix}{who}: HM-232 ({detail}) — se elimina')
-        if old.file_path:
-            # The old merge left some documents shared with the HM-126 row;
-            # only delete a blob no surviving permit still points at.
-            shared = EmployeePermit.query.filter(
-                EmployeePermit.file_path == old.file_path,
-                EmployeePermit.id.notin_(purged_ids),
-            ).first()
-            if shared is None:
-                documentos += 1
-                if not dry_run:
-                    delete_stored_file(old.file_path)
-        if not dry_run:
-            db.session.delete(old)
-        eliminados += 1
-
-    if omitidos:
-        print(f'\n{prefix}Omitidos — el HM-232 es el único registro con datos '
-              f'(pase los datos al HM-126 o use --include-unmerged):')
-        for line in omitidos:
-            print(line)
-
-    if not dry_run:
-        db.session.commit()
-
-    print(f'\n{prefix}Purga HM-232 completa: {eliminados} permisos eliminados, '
-          f'{documentos} documentos eliminados, {len(omitidos)} omitidos.')
-
-
 @app.cli.command('send-notifications')
 @click.option('--dry-run', is_flag=True, help='Preview without sending emails.')
 @click.option('--employee-id', type=int, default=None, help='Send to a single employee (for testing).')
@@ -3916,6 +3867,16 @@ with app.app_context():
             if stale:
                 print("[WARN] Local DB still has the old full uq_employee_permit_type constraint — "
                       "recreate instance/permits.db to allow several 'Otro' permits per employee")
+
+        # HM-126 and HM-232 are one permit (HM126). Own try: a failure here must
+        # not skip the remaining boot steps.
+        try:
+            hm = _merge_hm232_permits()
+            if hm['moved'] or hm['merged']:
+                print(f"[INFO] HM-232 merged into HM-126: {hm}")
+        except Exception as e:
+            db.session.rollback()
+            print(f"[WARN] HM-232 merge failed: {e}")
 
         # Fold the retired per-vehicle insurance codes onto their replacement.
         # 'Compulsorio' shipped briefly as its own code before it was merged into
