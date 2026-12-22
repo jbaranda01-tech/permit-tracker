@@ -2587,7 +2587,9 @@ def _gather_report_data(report_type, company_filter):
              .order_by(Equipment.company, Equipment.make))
         if company_filter:
             q = q.filter(Equipment.company == company_filter)
-        equipment_list = q.all()
+        # Natural unit-number order (2 < 12 < 100) within each company.
+        equipment_list = sorted(
+            q.all(), key=lambda eq: (eq.company or '', eq.unit_sort_key))
 
     if report_type in ('all', 'issues'):
         # Open issues only; grouped by company via the linked Equipment.
@@ -2600,13 +2602,16 @@ def _gather_report_data(report_type, company_filter):
         if company_filter:
             iq = iq.filter(Equipment.company == company_filter)
         # Sort in Python: company (matches the template's LB/PLI grouping), then
-        # by vehicle (unit # / display name), then newest first within a vehicle.
+        # by vehicle in natural unit-number order (2 < 12 < 100), then oldest
+        # report first within a vehicle (undated last). The inner join
+        # guarantees i.equipment is set.
         issues = sorted(
             iq.all(),
             key=lambda i: (
-                i.equipment.company if i.equipment else '',
-                i.equipment.display_name.lower() if i.equipment else '',
-                -(i.reported_at.toordinal() if i.reported_at else 0),
+                i.equipment.company or '',
+                i.equipment.unit_sort_key,
+                i.reported_at or datetime.max,
+                i.id,
             ),
         )
 
