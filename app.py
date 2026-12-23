@@ -2720,8 +2720,9 @@ def generate_pdf():
         # WeasyPrint needs native libs (Pango/Cairo/gobject) that may be absent
         # in local/dev environments, where the import raises OSError (not just
         # ImportError). Degrade gracefully to a printable HTML report instead of
-        # 500-ing the route.
-        app.logger.warning('PDF generation unavailable, serving HTML fallback: %s', e)
+        # 500-ing the route. Logged with the traceback: this fallback once hid a
+        # broken weasyprint/pydyf pin in production for weeks.
+        app.logger.exception('PDF generation unavailable, serving HTML fallback: %s', e)
         return html
 
 
