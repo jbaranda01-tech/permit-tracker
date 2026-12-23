@@ -12,6 +12,8 @@
     <meta charset="UTF-8">
     <title>{{ report_title }} — {{ today.strftime('%m/%d/%Y') }}</title>
     <style>
+        /* Landscape US Letter: the permit tables are wide (one column per type). */
+        @page { size: letter landscape; margin: 0.4in; }
         * { margin: 0; padding: 0; box-sizing: border-box; }
         body { font-family: 'Helvetica Neue', Arial, sans-serif; font-size: 9pt; color: #1a1a2e; padding: 20px; }
         .report-header { text-align: center; margin-bottom: 20px; border-bottom: 3px solid #1a1a2e; padding-bottom: 15px; }
