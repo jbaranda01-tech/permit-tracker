@@ -2865,24 +2865,25 @@ def export_excel():
 
     if issues:
         ws = new_sheet(wb, 'Averías',
-                       ['Empresa', 'Unidad', 'Categoría', 'Severidad', 'Estado',
+                       ['Empresa', 'Unidad', 'Clase', 'Categoría', 'Severidad', 'Estado',
                         'Descripción', 'Reportado por', 'Fecha Reporte'],
-                       [10, 12, 16, 12, 14, 50, 22, 14])
+                       [10, 12, 14, 16, 12, 14, 50, 22, 14])
         for r, issue in enumerate(issues, start=2):
             eq = issue.equipment
             ws.cell(row=r, column=1, value=eq.company if eq else '')
             ws.cell(row=r, column=2, value=eq.display_name if eq else '')
-            ws.cell(row=r, column=3, value=issue.category_label)
-            sev = ws.cell(row=r, column=4, value=issue.severity_label)
+            ws.cell(row=r, column=3, value=eq.equipment_class_label if eq else '')
+            ws.cell(row=r, column=4, value=issue.category_label)
+            sev = ws.cell(row=r, column=5, value=issue.severity_label)
             colors = _XLSX_SEVERITY_COLORS.get(issue.severity)
             if colors:
                 sev.fill = PatternFill(fill_type='solid', start_color=colors[0])
                 sev.font = Font(color=colors[1])
-            ws.cell(row=r, column=5, value=issue.status_label)
-            ws.cell(row=r, column=6, value=issue.description or '')
-            ws.cell(row=r, column=7, value=issue.reporter.name if issue.reporter else '')
+            ws.cell(row=r, column=6, value=issue.status_label)
+            ws.cell(row=r, column=7, value=issue.description or '')
+            ws.cell(row=r, column=8, value=issue.reporter.name if issue.reporter else '')
             if issue.reported_at:
-                d = ws.cell(row=r, column=8, value=issue.reported_at.date())
+                d = ws.cell(row=r, column=9, value=issue.reported_at.date())
                 d.number_format = 'MM/DD/YYYY'
 
     worked_issues = _gather_fulfillments(report_type, company_filter)

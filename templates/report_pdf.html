@@ -19,17 +19,23 @@
         .report-header { text-align: center; margin-bottom: 20px; border-bottom: 3px solid #1a1a2e; padding-bottom: 15px; }
         .report-header h1 { font-size: 18pt; margin-bottom: 4px; }
         .report-header p { font-size: 10pt; color: #555; }
-        .legend { display: flex; gap: 15px; justify-content: center; margin: 12px 0 20px; font-size: 8pt; }
-        .legend-item { display: flex; align-items: center; gap: 4px; }
-        .legend-dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
-        .dot-valid { background: #22c55e; }
-        .dot-expiring { background: #f59e0b; }
-        .dot-expired { background: #ef4444; }
-        .dot-missing { background: #94a3b8; }
-        .dot-na { background: #e2e8f0; }
+        /* Colour key: one compact block after the last table. Inline-block
+           chips (no flex/gap) so WeasyPrint lays it out predictably; the chips
+           reuse the .st-* / .sev-* cell classes so the key can't drift from
+           the cells it explains. */
+        .legend { margin-top: 14px; padding-top: 6px; border-top: 1px solid #e2e8f0; font-size: 7pt; color: #475569; text-align: center; page-break-inside: avoid; }
+        .legend-row { margin: 3px 0; }
+        .legend-label { font-weight: 700; text-transform: uppercase; letter-spacing: 0.3px; margin-right: 6px; }
+        .legend .status-cell { display: inline-block; margin: 0 3px; font-size: 6.5pt; }
 
-        .company-section { margin-bottom: 25px; page-break-inside: avoid; }
-        .company-title { font-size: 13pt; font-weight: 700; padding: 6px 10px; margin-bottom: 8px; color: white; }
+        /* Sections flow across pages. (A blanket page-break-inside: avoid here
+           pushed any table taller than the space left on page 1 to page 2,
+           leaving the first page with just the header.) Only the banner is
+           kept with its table, and rows are never split. */
+        .company-section { margin-bottom: 25px; }
+        .company-title { font-size: 13pt; font-weight: 700; padding: 6px 10px; margin-bottom: 8px; color: white; page-break-after: avoid; }
+        thead { display: table-header-group; }
+        tr { page-break-inside: avoid; }
         .company-lb { background: #b91c1c; }
         .company-pli { background: #ea580c; }
         .company-personal { background: #64748b; }
@@ -53,8 +59,8 @@
         .desc-cell { max-width: 220px; }
 
         .section-subtitle { font-size: 10pt; font-weight: 600; margin: 12px 0 6px; color: #334155; border-bottom: 1px solid #e2e8f0; padding-bottom: 3px; }
-        .footer { text-align: center; margin-top: 20px; font-size: 7pt; color: #94a3b8; border-top: 1px solid #e2e8f0; padding-top: 8px; }
-        @media print { body { padding: 10px; } .company-section { page-break-inside: avoid; } }
+        .footer { text-align: center; margin-top: 8px; font-size: 7pt; color: #94a3b8; }
+        @media print { body { padding: 10px; } }
     </style>
 </head>
 <body>
@@ -63,23 +69,6 @@
         <p>LB Caribe Services, Inc. & Professional Logistics, Inc.</p>
         <p>Generado: {{ today.strftime('%d de %B de %Y') }}</p>
     </div>
-
-    <div class="legend">
-        <span class="legend-item"><span class="legend-dot dot-valid"></span> Vigente</span>
-        <span class="legend-item"><span class="legend-dot dot-expiring"></span> Por Vencer (30 días)</span>
-        <span class="legend-item"><span class="legend-dot dot-expired"></span> Vencido</span>
-        <span class="legend-item"><span class="legend-dot dot-missing"></span> Incompleto</span>
-        <span class="legend-item"><span class="legend-dot dot-na"></span> N/A</span>
-    </div>
-
-    {% if issues %}
-    <div class="legend">
-        <span class="legend-item"><span class="legend-dot" style="background:#3b82f6;"></span> Severidad Baja</span>
-        <span class="legend-item"><span class="legend-dot" style="background:#f59e0b;"></span> Media</span>
-        <span class="legend-item"><span class="legend-dot" style="background:#f97316;"></span> Alta</span>
-        <span class="legend-item"><span class="legend-dot" style="background:#ef4444;"></span> Crítica</span>
-    </div>
-    {% endif %}
 
     {% macro status_cell(exp_date, applicability='YES') %}
         {% if applicability == 'N/A' %}
@@ -365,6 +354,7 @@
             <thead>
                 <tr>
                     <th>Unidad</th>
+                    <th>Tipo</th>
                     <th>Categoría</th>
                     <th>Severidad</th>
                     <th>Estado</th>
@@ -377,6 +367,7 @@
                 {% for issue in company_issues %}
                 <tr>
                     <td><strong>{{ issue.equipment.display_name }}</strong></td>
+                    <td>{{ issue.equipment.equipment_class_label }}</td>
                     <td>{{ issue.category_label }}</td>
                     <td><span class="status-cell sev-{{ issue.severity }}">{{ issue.severity_label }}</span></td>
                     <td>{{ issue.status_label }}</td>
@@ -390,6 +381,31 @@
     </div>
     {% endif %}
     {% endfor %}
+    {% endif %}
+
+    {% set has_permits = employees or equipment_list or company_permits %}
+    {% if has_permits or issues %}
+    <div class="legend">
+        {% if has_permits %}
+        <div class="legend-row">
+            <span class="legend-label">Permisos:</span>
+            <span class="status-cell st-valid">Vigente</span>
+            <span class="status-cell st-expiring">Por vencer (30 días)</span>
+            <span class="status-cell st-expired">Vencido</span>
+            <span class="status-cell st-missing">— Incompleto</span>
+            <span class="status-cell st-na">N/A</span>
+        </div>
+        {% endif %}
+        {% if issues %}
+        <div class="legend-row">
+            <span class="legend-label">Severidad:</span>
+            <span class="status-cell sev-baja">Baja</span>
+            <span class="status-cell sev-media">Media</span>
+            <span class="status-cell sev-alta">Alta</span>
+            <span class="status-cell sev-critica">Crítica</span>
+        </div>
+        {% endif %}
+    </div>
     {% endif %}
 
     <div class="footer">
